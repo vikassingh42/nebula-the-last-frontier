@@ -1,0 +1,6 @@
+{
+  "name": "HAND GESTURE SPACE SHOOTER",
+  "description": "A real-time webcam hand-gesture controlled arcade space shooter powered by MediaPipe Hand Landmarker and HTML5 Canvas.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
