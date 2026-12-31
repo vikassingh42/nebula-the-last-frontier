@@ -67,6 +67,61 @@ function isFingerExtended(
 }
 
 /**
+ * Resolve a MediaPipe asset path against Vite's configured base URL so assets
+ * load cleanly at both "/" (local/preview) and "/nebula-the-last-frontier/" (GitHub Pages).
+ */
+function resolveMediaPipeAssetUrl(relativePath: string): string {
+  const rawBase = import.meta.env.BASE_URL || '/';
+  const normalizedBase = rawBase.endsWith('/') ? rawBase : `${rawBase}/`;
+  const cleanPath = relativePath.replace(/^\/+/, '');
+  if (typeof window === 'undefined') {
+    return `${normalizedBase}${cleanPath}`;
+  }
+  const baseUrl = normalizedBase.startsWith('/')
+    ? new URL(normalizedBase, window.location.origin)
+    : new URL(normalizedBase, window.location.href);
+  return new URL(cleanPath, baseUrl).toString().replace(/\/+$/, '');
+}
+
+async function verifyAssetExists(url: string, label: string): Promise<void> {
+  let res: Response;
+  try {
+    res = await fetch(url, { method: 'HEAD', cache: 'no-cache' });
+  } catch (err) {
+    throw new Error(`Network error while loading ${label} from ${url}: ${String(err)}`);
+  }
+  if (res.status === 405) return; // Server disallows HEAD; let real loader fetch it.
+  if (!res.ok) {
+    throw new Error(`Failed to load ${label} (HTTP ${res.status}) at ${url}`);
+  }
+  const contentType = res.headers.get('content-type') || '';
+  if (contentType.includes('text/html')) {
+    throw new Error(`Invalid ${label} response (received HTML instead of asset) at ${url}`);
+  }
+}
+
+async function fetchModelBytes(url: string): Promise<Uint8Array> {
+  let res: Response;
+  try {
+    res = await fetch(url);
+  } catch (err) {
+    throw new Error(`Network error while loading hand tracking model from ${url}: ${String(err)}`);
+  }
+  if (!res.ok) {
+    throw new Error(`Failed to load hand tracking model (HTTP ${res.status}) at ${url}`);
+  }
+  const contentType = res.headers.get('content-type') || '';
+  if (contentType.includes('text/html')) {
+    throw new Error(`Invalid hand tracking model response (received HTML instead of binary) at ${url}`);
+  }
+  const buffer = await res.arrayBuffer();
+  if (buffer.byteLength === 0) {
+    throw new Error(`Hand tracking model file is empty at ${url}`);
+  }
+  return new Uint8Array(buffer);
+}
+
+/**
  * Filter out MediaPipe WASM informational logs (e.g. "INFO: Created TensorFlow Lite XNNPACK delegate for CPU.")
  * that Emscripten emits via console.error by default, preventing false-positive runtime errors.
  */
@@ -122,6 +177,7 @@ export function useTracking(
   const lastVideoTimeRef = useRef<number>(-1);
   const lastTimestampRef = useRef<number>(0);
   const lastUiSyncRef = useRef<number>(0);
+  const initializingRef = useRef<boolean>(false);
 
   const settingsRef = useRef<GameSettings>(settings);
   const onVisualGestureRef = useRef<VisualGestureCallback | undefined>(onVisualGesture);
@@ -667,18 +723,36 @@ export function useTracking(
   }, [drawPreview, registerVisualClapPulse, registerVisualSnapPulse]);
 
   const enableCamera = useCallback(async () => {
-    if (cameraStatus === 'initializing' || cameraStatus === 'ready') return;
-
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      setCameraStatus('unavailable');
-      setErrorMessage('Camera API unavailable. Switch to Mouse & Keyboard mode.');
+    if (initializingRef.current || cameraStatus === 'initializing' || cameraStatus === 'ready') {
       return;
     }
 
+    if (typeof window !== 'undefined' && !window.isSecureContext) {
+      setCameraStatus('unavailable');
+      setErrorMessage('Camera requires HTTPS or localhost. Switch to Mouse & Keyboard mode.');
+      return;
+    }
+
+    if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
+      setCameraStatus('unavailable');
+      setErrorMessage('Camera API unavailable in this browser. Switch to Mouse & Keyboard mode.');
+      return;
+    }
+
+    if (typeof WebAssembly === 'undefined') {
+      setCameraStatus('error');
+      setErrorMessage('WebAssembly is not supported in this browser. Switch to Mouse & Keyboard mode.');
+      return;
+    }
+
+    initializingRef.current = true;
     setCameraStatus('initializing');
     setErrorMessage(null);
 
+    let phase: 'camera' | 'wasm' | 'model' | 'init' = 'camera';
+
     try {
+      // Request camera immediately inside the user click handler to preserve browser permission activation
       const stream = await navigator.mediaDevices.getUserMedia({
         video: {
           width: { ideal: 640 },
@@ -696,11 +770,22 @@ export function useTracking(
       }
 
       if (!handLandmarkerRef.current) {
+        const wasmDirUrl = resolveMediaPipeAssetUrl('mediapipe/wasm');
+        const modelUrl = resolveMediaPipeAssetUrl('mediapipe/hand_landmarker.task');
+
+        phase = 'wasm';
+        await verifyAssetExists(`${wasmDirUrl}/vision_wasm_internal.js`, 'MediaPipe WASM loader');
+        await verifyAssetExists(`${wasmDirUrl}/vision_wasm_internal.wasm`, 'MediaPipe WASM binary');
+
+        phase = 'model';
+        const modelBytes = await fetchModelBytes(modelUrl);
+
+        phase = 'init';
         handLandmarkerRef.current = await withBenignMediaPipeLogFilter(async () => {
-          const vision = await FilesetResolver.forVisionTasks('/mediapipe/wasm');
+          const vision = await FilesetResolver.forVisionTasks(wasmDirUrl);
           return HandLandmarker.createFromOptions(vision, {
             baseOptions: {
-              modelAssetPath: '/mediapipe/hand_landmarker.task',
+              modelAssetBuffer: modelBytes,
               delegate: 'CPU',
             },
             runningMode: 'VIDEO',
@@ -717,17 +802,33 @@ export function useTracking(
       rafIdRef.current = requestAnimationFrame(processLoop);
     } catch (err) {
       stopCamera();
-      const domErr = err as DOMException | undefined;
+      handLandmarkerRef.current?.close();
+      handLandmarkerRef.current = null;
+      const domErr = err as DOMException | Error | undefined;
+      const detail = domErr instanceof Error ? domErr.message : String(err);
+      console.error(`[NEBULA Hand Tracking] Failed during ${phase}:`, err);
+
       if (domErr?.name === 'NotAllowedError' || domErr?.name === 'PermissionDeniedError') {
         setCameraStatus('denied');
         setErrorMessage('Camera access denied. Mouse & Keyboard mode is ready.');
-      } else if (domErr?.name === 'NotFoundError') {
+      } else if (domErr?.name === 'NotFoundError' || domErr?.name === 'DevicesNotFoundError') {
         setCameraStatus('unavailable');
         setErrorMessage('No webcam found. Mouse & Keyboard mode is ready.');
+      } else if (domErr?.name === 'NotReadableError' || domErr?.name === 'TrackStartError') {
+        setCameraStatus('error');
+        setErrorMessage('Camera is already in use by another app.');
+      } else if (phase === 'wasm') {
+        setCameraStatus('error');
+        setErrorMessage(`Could not load hand-tracking WASM assets. ${detail}`);
+      } else if (phase === 'model') {
+        setCameraStatus('error');
+        setErrorMessage(`Could not load hand-tracking model file. ${detail}`);
       } else {
         setCameraStatus('error');
-        setErrorMessage('Hand tracker unavailable. Use Mouse & Keyboard mode.');
+        setErrorMessage(`Hand tracker failed to start. ${detail}`);
       }
+    } finally {
+      initializingRef.current = false;
     }
   }, [cameraStatus, processLoop, stopCamera]);
 

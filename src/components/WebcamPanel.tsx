@@ -78,9 +78,16 @@ export function WebcamPanel({
             ) : (
               <>
                 <CameraOff className="w-4 h-4 text-slate-400" />
-                <p className="text-[10px] leading-snug text-slate-400">
+                <p className="text-[10px] leading-snug text-slate-400 line-clamp-3">
                   {errorMessage ?? 'Camera not connected'}
                 </p>
+                <button
+                  type="button"
+                  onClick={onEnableCamera}
+                  className="px-2.5 py-1 rounded-md bg-sky-500/20 hover:bg-sky-500/35 border border-sky-400/40 text-sky-200 text-[10px] font-medium cursor-pointer"
+                >
+                  Retry
+                </button>
               </>
             )}
           </div>
